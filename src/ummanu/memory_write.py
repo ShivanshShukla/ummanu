@@ -27,6 +27,7 @@ from ummanu.memory.canon import (
 )
 from ummanu.memory_errors import (
     MemoryExportPublishError,
+    MemoryFactExistsError,
     MemoryLockError,  # noqa: F401  # Public compatibility re-export.
     MemoryPermissionError,
     MemoryProtocolError,  # noqa: F401  # Public compatibility re-export.
@@ -636,15 +637,17 @@ def _write_locked(
     target = facts_dir / scope_dir / f"{slug}.md"
     supersedes = tuple(str(item) for item in proposal.get("supersedes", []))
 
+    fact_text = str(proposal["fact_text"])
     if target.exists():
-        raise MemoryValidationError(f"memory fact already exists: {fact_id}")
+        # Only the writer can compare the prepared fact and the canon under the same lock.
+        same_content = target.is_file() and target.read_bytes() == fact_text.encode("utf-8")
+        raise MemoryFactExistsError(fact_id, same_content=same_content)
     supersede_paths = _supersede_paths(facts_dir, supersedes)
     if op == "supersede" and not supersede_paths:
         raise MemoryValidationError("supersede requires at least one superseded fact")
     if fact_id in supersedes:
         raise MemoryValidationError("new fact cannot supersede itself")
 
-    fact_text = str(proposal["fact_text"])
     # `state/memory` leaves the host with the next checkpoint, so the fact passes the same secret gate.
     if redact(fact_text) != fact_text:
         raise MemoryValidationError(f"secret detected in memory fact: {fact_id}")

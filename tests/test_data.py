@@ -19,6 +19,7 @@ from tests.owner_checkpoint_fixtures import bell_rows
 from tests.po_checkpoint_fixtures import FINISHED, MOMENT, po_records, seed_po
 from tests.sql_backend_fixtures import card_store
 from ummanu import memory_journal
+from ummanu.automations.agents.curator import memory_protocol
 from ummanu.board.close_checkpoint import read_checkpoint_close_facts, require_close_set_parity
 from ummanu.board.origin_checkpoint import read_checkpoint_outbox, require_outbox_parity
 from ummanu.board.origin_outbox import OriginOutboxStore
@@ -159,6 +160,78 @@ class DataLayoutTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "could not write data manifest"),
             ):
                 init_layout(data_dir)
+
+
+class CuratorMemoryWriteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from ummanu.runtime.state import AgentState
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.state = AgentState("curator", root / "agent")
+        self.data_dir = root / "data"
+        self.file = root / "fact.md"
+        self.file.write_text("---\ncreated: 2000-01-01\n---\nfirst version\n", encoding="utf-8")
+        self.request = memory_protocol.MemoryWriteRequest(
+            instance=init_instance_repo(root / "instance"),
+            actor="curator:claude/session",
+            scope="global",
+            slug="deploy",
+            fact_file=self.file,
+            data_dir=self.data_dir,
+        )
+        self.target = memory_facts_dir(self.request.instance) / "global" / "deploy.md"
+
+    def test_only_identical_facts_are_successful_skips(self) -> None:
+        memory_protocol.write_fact(self.state, self.request)
+        original = self.target.read_bytes()
+        result = memory_protocol.write_fact(self.state, self.request)
+        self.assertEqual(result["op"], "skip")
+
+        self.file.write_text("---\ncreated: 2000-01-01\n---\na different fact\n", encoding="utf-8")
+        with self.assertRaises(memory_protocol.MemoryProtocolError) as caught:
+            memory_protocol.write_fact(self.state, self.request)
+        self.assertEqual(caught.exception.payload["error"], "validation")
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def lock_commit(self) -> None:
+        def run(args, *, check, **kwargs):
+            if "commit" in args:
+                self.propose_id = args[args.index("--propose-id") + 1]
+                with memory_journal._memory_journal_lock(self.data_dir / "memory"):
+                    return subprocess.run(args, check=check, **kwargs)
+            return subprocess.run(args, check=check, **kwargs)
+
+        with self.assertRaises(memory_protocol.MemoryProtocolError) as caught:
+            memory_protocol.write_fact(self.state, self.request, runner=run)
+        self.assertEqual(caught.exception.payload["error"], "locked")
+
+    def test_retry_reuses_the_proposal_for_unchanged_input(self) -> None:
+        self.lock_commit()
+        result = memory_protocol.write_fact(self.state, self.request)
+        self.assertEqual(result["propose_id"], self.propose_id)
+
+    def test_retry_rejects_a_missing_input_file(self) -> None:
+        self.lock_commit()
+        self.file.unlink()
+        with self.assertRaises(memory_protocol.MemoryProtocolError) as caught:
+            memory_protocol.write_fact(self.state, self.request)
+        self.assertEqual(caught.exception.payload["error"], "validation")
+        self.assertFalse(self.target.exists())
+
+    def test_retry_commits_the_corrected_file(self) -> None:
+        self.lock_commit()
+        self.file.write_text("corrected version\n", encoding="utf-8")
+        memory_protocol.write_fact(self.state, self.request)
+        self.assertIn("corrected version", self.target.read_text(encoding="utf-8"))
+
+    def test_retry_uses_corrected_metadata_with_unchanged_text(self) -> None:
+        from dataclasses import replace
+
+        self.lock_commit()
+        memory_protocol.write_fact(self.state, replace(self.request, tags="corrected"))
+        self.assertIn("corrected", self.target.read_text(encoding="utf-8"))
 
 
 class ExportTests(unittest.TestCase):

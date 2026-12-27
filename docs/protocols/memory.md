@@ -34,6 +34,11 @@ refused with a permission error saying butler proposals await curator review. Ev
 and `operator` may use only a `source` of its own role, so a butler proposal stays butler-sourced through
 commit. An actor commits its own proposal; a `ummanu` or `operator` actor may commit anyone's.
 
+`curator memory-write` reuses a saved proposal only when the input file contents and write options
+match. A duplicate slug remains a validation error from the writer, with `same_content` indicating
+whether the prepared fact matches the stored bytes under the writer lock. Only a match lets the
+curator report `op: skip`. To replace a card, choose a new slug and pass `--supersedes OLD-ID`.
+
 Writer operations require an actor and go through the journal protocol; direct edits bypass the audit
 trail. `reindex` changes only the derived index and must not overlap another index writer. Model and
 dimension come from instance configuration.

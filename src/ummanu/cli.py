@@ -2345,6 +2345,7 @@ def _print_memory_write_result(result) -> None:
 def _print_memory_error(op: str, exc: Exception) -> int:
     from ummanu.memory_write import (
         MemoryExportPublishError,
+        MemoryFactExistsError,
         MemoryLockError,
         MemoryPermissionError,
         MemoryValidationError,
@@ -2380,7 +2381,10 @@ def _print_memory_error(op: str, exc: Exception) -> int:
     else:
         code = 1
         kind = "runtime"
-    _print_json({"ok": False, "op": op, "error": kind, "message": str(exc)})
+    payload = {"ok": False, "op": op, "error": kind, "message": str(exc)}
+    if isinstance(exc, MemoryFactExistsError):
+        payload["same_content"] = exc.same_content
+    _print_json(payload)
     return code
 
 
