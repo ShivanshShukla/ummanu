@@ -253,8 +253,12 @@ python3 -P -m ummanu data export --instance INSTANCE [--copy-transcripts]
 
 `data init` creates the local layout and manifest. The memory-fact canon is
 `INSTANCE/state/memory/facts`; the data directory keeps its export and index. `data export` writes
-normalised board, memory, run and transcript exports; without `--copy-transcripts` only a transcript
-inventory is kept.
+normalised board, memory, run, transcript and artifact exports; without `--copy-transcripts` only a
+transcript inventory is kept. Transcripts come from `~/.claude/projects` and from the Codex sessions in
+`DATA_DIR/codex-home`, in the `UMMANU_CODEX_HOME` of the command's own environment, in the legacy Orca
+home and in `~/.codex`. Each workspace's `TASK.md` and `REVIEW.md` come from `DATA_DIR/workspaces` and the
+legacy `~/orca/workspaces`. The command, like `backup create`, prints how many files each place gave and
+warns when an expected one does not exist.
 
 ## Checkpoint writer
 
