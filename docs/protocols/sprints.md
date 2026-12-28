@@ -125,7 +125,9 @@ the observer's disposition moves need no sprint override. Before anything is wri
 move the plan would make is checked against the Card transition table for the closing role; a close with
 a move its role may not make (for the observer, any card still in Assessment) is refused whole as
 `close_plan_forbidden` (exit 3, `owner_conflict` in the operation layer), naming each card and its
-column, and writes nothing. The observer decides such a card with `task decide` before it closes.
+column, and writes nothing. The observer decides such a card with `task decide` before it closes. No
+role's close moves a card out of Post-merge CI: a plan with `done` or `drop` for one is refused the same
+way, and a non-green result is closed with [`task dispose-post-merge`](#manual-disposition) first.
 
 A write whose role is `po` and whose actor is `observer` is refused as `role_masquerade` (exit 3), with a
 message naming `--role observer`, before anything is read or written. It is one check,
@@ -235,7 +237,8 @@ nothing to the issue; the close event carries the basis.
 A disposition ends with the card archived. `done` moves it to Done; `drop` moves it through Ready (the
 edge that releases a retained worker). Both moves carry the disposition's reason as the card comment,
 and the archive carries it again. A card whose dispatcher work is still live is refused with
-`live_work`, naming it; settle the head first.
+`live_work`, naming it; settle the head first. A card in Post-merge CI is refused with
+`close_plan_forbidden`, with live work or without.
 
 `closed` is published as the last step. The terminal phase order is the verdicts on the declared issues, the archival of the Done cards, the dispositions, the knowledge closeout, then the
 status, then the reserved-project index and completion of the transaction. An interrupted close rolls back:
