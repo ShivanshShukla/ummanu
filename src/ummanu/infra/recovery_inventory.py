@@ -9,11 +9,13 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ummanu import _proc, head_registry, state_repo
-from ummanu.checkpoint import DEFAULT_REMOTE
+from ummanu.checkpoint import published_remote, published_repository
 from ummanu.head_health import PROBE_TTL_SECONDS, HeadHealth, HeadReadiness, run_probe
 from ummanu.infra.github_credential import (
+    GITHUB_HOST,
     CredentialError,
     CredentialReadiness,
     RemoteExecution,
@@ -56,7 +58,7 @@ def collect_recovery_inventory(
     projects = _project_git_consumers(report, instance_dir)
     consumers = _credential_consumers(instance_dir, resources, checkpoint, projects)
     paths = _path_rows(report)
-    bypasses = _git_bypasses(instance_dir, projects)
+    bypasses = _git_bypasses(instance_dir, report.data_dir, projects)
     store = store_health(instance_dir)
     if store.get("initialized"):
         materializations, materialization_error = _materialization_rows(
@@ -343,20 +345,6 @@ def _credential_consumers(
         if "reason" in credential and credential["reason"] is not None
         else "checkpoint credential has not been inspected"
     )
-    try:
-        if not (instance_dir / ".git").exists():
-            raise state_repo.StateRepoError(f"instance repo is unavailable: {instance_dir}")
-        remote = state_repo.git(
-            instance_dir,
-            ["config", "--get", f"remote.{DEFAULT_REMOTE}.url"],
-            label="inspect checkpoint remote",
-        ).strip()
-        if not remote:
-            raise state_repo.StateRepoError("checkpoint remote is unavailable")
-    except state_repo.StateRepoError:
-        if credential_state != "managed-ready":
-            credential_state = "unknown"
-            credential_reason = "checkpoint remote is unavailable, so credential applicability is unknown"
     rows.append(
         {
             "consumer": "checkpoint-github",
@@ -523,12 +511,13 @@ def _ambient_credential_action(projects: list[dict[str, Any]], subject: str) -> 
 GIT_BYPASS_KEY_PATTERN = r"^(url\..*\.insteadof|credential(\..*)?\.helper)$"
 
 
-def git_bypass_entries(show_origin_output: str) -> list[tuple[str, str, str]]:
-    """(origin, kind, value) per `git config --show-origin --get-regexp GIT_BYPASS_KEY_PATTERN` line.
+def git_bypass_entries(show_origin_output: str) -> list[tuple[str, str, str, str]]:
+    """(origin, kind, url, value) per `git config --show-origin --get-regexp GIT_BYPASS_KEY_PATTERN` line.
 
-    kind is `insteadOf` for a URL rewrite and `credential-helper` for a credential helper.
+    kind is `insteadOf` for a URL rewrite and `credential-helper` for a credential helper. url is the URL
+    in the key, "" for a helper of every host.
     """
-    entries: list[tuple[str, str, str]] = []
+    entries: list[tuple[str, str, str, str]] = []
     for line in show_origin_output.splitlines():
         origin, separator, setting = line.partition("\t")
         if not separator:
@@ -538,28 +527,28 @@ def git_bypass_entries(show_origin_output: str) -> list[tuple[str, str, str]]:
         kind = (
             "insteadOf" if lower.startswith("url.") and lower.endswith(".insteadof") else "credential-helper"
         )
-        entries.append((origin, kind, value))
+        url = key.partition(".")[2].rpartition(".")[0]
+        entries.append((origin, kind, url, value))
     return entries
 
 
-def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+def _git_bypasses(
+    instance_dir: Path, data_dir: Path | None, projects: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Git settings that change how the checkpoint's repository reaches its remote."""
     projects = projects or []
     rows: list[dict[str, Any]] = []
-    if not (instance_dir / ".git").exists():
+    published = published_repository(instance_dir, data_dir)
+    if published is None:
         return rows
     try:
-        remote = state_repo.git(
-            instance_dir,
-            ["config", "--get", f"remote.{DEFAULT_REMOTE}.url"],
-            label="inspect checkpoint remote",
-        ).strip()
-        if not remote:
-            return rows
+        remote = published_remote(published)
         transport = RemoteExecution(remote, "checkpoint", instance_dir=instance_dir).transport
     except state_repo.StateRepoError:
         return rows
-    # Ambient helpers and files matter once any inventoried consumer authenticates.
-    authenticated = transport != "local" or any(row.get("transport") != "local" for row in projects)
+    # Ambient helpers and files matter once any inventoried consumer authenticates over HTTP.
+    transports = {transport, *(str(row.get("transport")) for row in projects)} - {"local", "ssh"}
+    authenticated = bool(transports)
     # A local remote needs no authentication and adds no transport row. URL rewrites are still
     # inventoried below, because Git applies them before choosing the transport.
     if transport in {"ssh", "unmanaged", "https-unsupported"}:
@@ -579,16 +568,13 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
                 "git",
                 "-C",
                 str(instance_dir),
-                "config",
-                "--show-origin",
-                "--get-regexp",
-                GIT_BYPASS_KEY_PATTERN,
+                *published.args(["config", "--show-origin", "--get-regexp", GIT_BYPASS_KEY_PATTERN]),
             ],
             timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
         result = None
-    for origin, kind, value in git_bypass_entries(
+    for origin, kind, url, value in git_bypass_entries(
         str(result.stdout) if result is not None and result.returncode == 0 else ""
     ):
         if kind == "insteadOf":
@@ -596,7 +582,10 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
                 continue
             reason = "an applicable Git URL rewrite can bypass the declared checkpoint transport"
         else:
-            if not authenticated:
+            # An empty value only clears the helpers before it.
+            if not authenticated or not value:
+                continue
+            if transports == {"github-https"} and _other_host(url):
                 continue
             reason = (
                 "ambient Git credential configuration exists; managed Ummanu GitHub operations disable it, "
@@ -609,7 +598,7 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
                 "state": "manual-only",
                 "supported": False,
                 "configuration_key": "url.*.insteadOf" if kind == "insteadOf" else "credential.*",
-                "configuration_scope": _git_configuration_scope(origin, instance_dir),
+                "configuration_scope": _git_configuration_scope(origin, published.config_file),
                 "reason": reason,
                 "supported_next_action": "remove the ambient Git bypass after confirming no unrelated repository needs it"
                 if kind == "insteadOf"
@@ -617,7 +606,7 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
             }
         )
     if not authenticated:
-        # Credential files cannot authenticate a local transport.
+        # Credential files cannot authenticate a local or SSH transport.
         return rows
     candidates = [Path.home() / ".git-credentials"]
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -642,12 +631,22 @@ def _git_bypasses(instance_dir: Path, projects: list[dict[str, Any]] | None = No
     return rows
 
 
-def _git_configuration_scope(origin: str, instance_dir: Path) -> str:
+def _other_host(url: str) -> bool:
+    """Whether a credential setting for `url` can never apply to github.com."""
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    # Git allows `*` in the host of the setting; such a pattern counts as applicable.
+    return host is not None and "*" not in host and host != GITHUB_HOST
+
+
+def _git_configuration_scope(origin: str, repository_config: Path) -> str:
     """Classify provenance without echoing a config path or credential-bearing command line."""
     if origin.startswith("file:"):
         try:
             configured = Path(origin.removeprefix("file:")).expanduser().resolve(strict=False)
-            local = (instance_dir / ".git" / "config").resolve(strict=False)
+            local = repository_config.resolve(strict=False)
         except OSError:
             return "file"
         return "repository" if configured == local else "ambient-file"
