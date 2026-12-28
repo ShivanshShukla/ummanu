@@ -232,6 +232,9 @@ sending again with the same form is safe`, `data.reason = outcome_unknown`), a s
 unexpected error. A lost answer to a stop or a close says repeating it is safe (both are idempotent).
 The web never starts a turn itself.
 
+When the store cannot read the form's own page either, the answer is a page with the refusal and the
+same form alone: its request id, text, images or title.
+
 **Turn environment.** Every turn process gets `UMMANU_PO_SESSION=<session_id>` beside the product
 runtime's `PATH`/`PYTHONPATH`, on its first launch, a re-run and a relaunch alike. `sprint create` inside
 a turn takes it as the default of `--po-session`, so the sprint records the session that opened it.
