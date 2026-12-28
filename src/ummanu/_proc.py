@@ -37,6 +37,43 @@ def run(
     )
 
 
+def run_interrupting(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    grace: float,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """`run` for a command a kill can leave half-done: at ``timeout`` it gets ``SIGINT``, and
+    ``SIGKILL`` only once ``grace`` more seconds have passed. One that still succeeds is not a timeout.
+
+    ``SIGINT`` and not ``SIGTERM``: ``apt-get`` ignores it while its ``dpkg`` runs and so ends after it,
+    while ``SIGTERM`` ends ``apt-get`` at once and orphans that ``dpkg``.
+    """
+    with subprocess.Popen(
+        argv,
+        env=env,
+        cwd=cwd,
+        text=True,
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.send_signal(signal.SIGINT)
+                stdout, stderr = process.communicate(timeout=grace)
+                if process.returncode != 0:
+                    raise
+        except BaseException:
+            process.kill()
+            raise
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
 def run_isolated(
     argv: Sequence[str],
     *,
