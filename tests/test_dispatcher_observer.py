@@ -91,7 +91,7 @@ from ummanu.dispatch.tui import (
 from ummanu.dispatch.types import HostError, LegacyDispatcherRecord
 from ummanu.dispatch.watchdog import initial_output_stall_seconds
 from ummanu.dispatch.worker_lifecycle import head_run_binding
-from ummanu.head_health import HeadReadiness
+from ummanu.head_health import PROVIDER_FAILURE_BACKOFF_SECONDS, HeadReadiness
 from ummanu.head_registry import canonical_heads
 from ummanu.infra import git_worktree
 from ummanu.observer_root import observer_root_repo
@@ -921,6 +921,59 @@ class ObserverLifecycleTests(TwoOpenSprintAdmission, unittest.TestCase):
         after = self.runtime.production_tick()
         self.assertNotIn("observer-stopped", [row["action"] for row in self.actions(after)])
         self.assertEqual(self.observers()["sprint:1"].fallback_head, "claude-opus")
+
+    def test_a_refusal_no_head_can_replace_lets_the_provider_come_back_after_its_reset(self) -> None:
+        self.open_sprint()
+        self.board.save_metadata(12, sprint_ref="sprint:1")
+        self.runtime.production_tick()
+        first_run = str(self.observers()["sprint:1"].head_run.get("run_id") or "")
+        start = time.time()
+        refused = ProviderError(KIND_QUOTA, None, "You've hit your usage limit", reset_at=start + 3600, at=start)
+        self.host.observer_provider_failure = lambda record: (  # type: ignore[attr-defined]
+            {
+                "state": "failed",
+                "run_id": first_run,
+                "head": record.head,
+                "resource": "openai-sub",
+                "error": refused.to_json(),
+            }
+            if record.head_run.get("run_id") == first_run
+            else {"state": "none"}
+        )
+
+        self._assert_refused_until(start, 3600, status="exhausted")
+
+    def test_a_login_screen_no_head_can_replace_lets_the_provider_come_back_after_the_hold(self) -> None:
+        self.open_sprint()
+        self.board.save_metadata(12, sprint_ref="sprint:1")
+        self.runtime.production_tick()
+        root = self.data_dir / "heads"
+        hold_on_login_screen(self, root, str(self.observers()["sprint:1"].head_run.get("run_id") or ""))
+        self.host.observer_provider_failure = lambda record: (  # type: ignore[attr-defined]
+            provider_failure_for_persisted_run(record.head_run, local_pty_root=root)
+        )
+
+        self._assert_refused_until(
+            time.time(), PROVIDER_FAILURE_BACKOFF_SECONDS, status="unauthenticated"
+        )
+
+    def _assert_refused_until(self, start: float, hold: int, *, status: str) -> None:
+        """The refused head stays with an unmoved expiry for `hold` seconds, then a ready probe replaces it."""
+        first_run = self.observers()["sprint:1"].head_run.get("run_id")
+        for elapsed in (0, hold // 3, hold - 60):
+            with mock.patch("time.time", return_value=start + elapsed):
+                held = self.runtime.production_tick()
+                readiness = self.runtime.head_health.check("codex-observer")
+            self.assertEqual([row["action"] for row in self.actions(held)], ["observer-launch-deferred"])
+            self.assertEqual((readiness.status, readiness.until), (status, start + hold))
+
+        with mock.patch("time.time", return_value=start + hold + 1):
+            back = self.runtime.production_tick()
+            readiness = self.runtime.head_health.check("codex-observer")
+
+        self.assertEqual(readiness.status, "ready")
+        self.assertEqual([row["action"] for row in self.actions(back)], ["observer-relaunched"])
+        self.assertNotEqual(self.observers()["sprint:1"].head_run.get("run_id"), first_run)
 
     def test_an_observer_held_on_its_login_screen_from_launch_is_replaced_on_the_other_family(self) -> None:
         """The launch carried no batch and the head never took a turn: nothing is pending to wake it.
