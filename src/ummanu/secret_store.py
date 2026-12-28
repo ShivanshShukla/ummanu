@@ -53,6 +53,7 @@ from ummanu.config import _safe_yaml_error, validate
 from ummanu.infra.export_allowlist import is_exported
 from ummanu.memory.canon import CanonTransaction, canon_transaction, recover_canon_undo
 from ummanu.runtime import role_env
+from ummanu.runtime.paths import INSTANCE_CONFIG_NAME, INSTANCE_ENV, env_value
 from ummanu.runtime.redact import looks_like_credential, redact
 from ummanu.runtime_env import RuntimeEnvError, parse_env_value
 from ummanu.secret_words import RECOVERY_WORDS
@@ -99,7 +100,7 @@ INSTALLATION_SCOPE = "installation"
 PROJECT_SCOPE_PREFIX = "project:"
 
 # Where a value is materialized: `runtime-env` is the installation's env file, whose path only
-# `role_env.runtime_env_path()` answers; `file` is any other env file, with its path in the catalog.
+# `role_env.installation_runtime_env_path()` answers; `file` is any other env file, with its path in the catalog.
 MATERIALIZE_RUNTIME_ENV = "runtime-env"
 MATERIALIZE_FILE = "file"
 MATERIALIZE_TARGETS = (MATERIALIZE_RUNTIME_ENV, MATERIALIZE_FILE)
@@ -951,13 +952,30 @@ def materialize_secrets(
 def materialize_path(instance_dir: Path, entry: dict[str, Any]) -> Path:
     """Resolve one catalog entry's materialization target to a path.
 
-    `runtime-env` never carries a path: `role_env` answers it, override included, so the store and a
-    launched head mean the same file.
+    `runtime-env` never carries a path: `role_env` answers it for this installation, so the store and a
+    launched head mean the same file. An override is refused when it is not bound to this installation or
+    lies in the live root of another one: the write would replace that file whole.
     """
     instruction = entry.get("materialize") or {}
     target = instruction.get("target")
     if target == MATERIALIZE_RUNTIME_ENV:
-        return role_env.runtime_env_path()
+        path = role_env.installation_runtime_env_path(instance_dir)
+        ambient = env_value(role_env.RUNTIME_ENV_FILE_ENV, nonempty=True)
+        if ambient is None:
+            return path
+        names = " or ".join(role_env.RUNTIME_ENV_FILE_ENVS)
+        override = Path(ambient).expanduser().resolve()
+        if override != path.resolve():
+            raise SecretStoreStateError(
+                f"{names} names {ambient}, but {INSTANCE_ENV} does not bind this environment to "
+                f"{instance_dir}: unset the override to use {path}"
+            )
+        if override.parent != instance_dir.resolve() and (override.parent / INSTANCE_CONFIG_NAME).exists():
+            raise SecretStoreStateError(
+                f"{names} names {ambient}, the file of another installation: unset the override, or "
+                f"drop --runtime-env, to use {instance_dir / 'runtime.env'}"
+            )
+        return path
     if target == MATERIALIZE_FILE:
         path = Path(str(instruction.get("path", ""))).expanduser()
         if not str(path):
