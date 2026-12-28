@@ -91,6 +91,7 @@ from ummanu.dispatch.ownership import (
 from ummanu.dispatch.tick_telemetry import tick_stage, tick_stage_entering
 from ummanu.dispatch.types import HostError, OwnershipChanged
 from ummanu.infra import git_worktree
+from ummanu.runtime.head import sandbox
 from ummanu.runtime.role_env import WORKSPACE_NAMESPACE, WORKSPACE_TMPDIR, WORKSPACE_TOOL_CACHES
 
 #: The bound of one cleanup Git child outside an automatic replay, and its ceiling inside one.
@@ -370,6 +371,35 @@ def _remove_namespace(namespace: Path, disposal: _Disposal) -> None:
         os.rmdir(namespace.name, dir_fd=parent)
     finally:
         os.close(parent)
+
+
+def _discard_tree(parent: int, name: str, disposal: _Disposal) -> None:
+    """Remove what can be removed of the directory `name` in `parent`, following no link.
+
+    An entry that cannot be removed stays and the rest still goes; a directory without access for its
+    owner (a package cache keeps read-only ones) is opened up first.
+    """
+    held = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        os.chmod(f"/proc/self/fd/{held}", 0o700)
+        directory = os.open(f"/proc/self/fd/{held}", os.O_RDONLY | os.O_DIRECTORY)
+    finally:
+        os.close(held)
+    try:
+        with os.scandir(directory) as scan:
+            entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in scan]
+        for entry, nested in entries:
+            _check("sandbox state removal")
+            with contextlib.suppress(OSError, RecursionError):
+                if nested:
+                    _discard_tree(directory, entry, disposal)
+                else:
+                    os.unlink(entry, dir_fd=directory)
+                    disposal.removed += 1
+    finally:
+        os.close(directory)
+    os.rmdir(name, dir_fd=parent)
+    disposal.removed += 1
 
 
 def _clear_directory(directory: int, what: str, disposal: _Disposal) -> None:
@@ -1944,6 +1974,29 @@ class CleanupOwner:
             if not removed:
                 raise HostError("cleanup worktree removal failed; directory or registration remains")
 
+    def _remove_sandbox_state(self, intent: dict[str, Any]) -> None:
+        """Remove the temp and Claude config directories the sandboxed heads of the gone workspace had.
+
+        The transcripts that the config directory links to stay. So does what this user cannot delete or
+        look into: it must not hold the cleanup.
+        """
+        workspace = intent["identity"].get("workspace")
+        if not workspace or self._planned is not None:
+            return
+        state = sandbox.workspace_state(Path(workspace), Path.home() / sandbox.STATE_DIR)
+        left = [path for path in state if os.path.isdir(path)]  # False for a path it may not look at
+        if not left:
+            return
+        disposal = _Disposal()
+        with self.admission(intent["task"], intent=intent), self._resumable(intent, disposal):
+            for path in left:
+                with contextlib.suppress(OSError, RecursionError):
+                    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        _discard_tree(parent, path.name, disposal)
+                    finally:
+                        os.close(parent)
+
     def _published(self, repo: Path, tip: str) -> bool:
         return bool(
             _git(
@@ -2166,6 +2219,7 @@ class CleanupOwner:
                     self._verify_commits(intent, repo)
                 self._adopt_tip(key, intent, repo)
                 self._remove_workspace(intent, repo)
+                self._remove_sandbox_state(intent)
                 intent["progress"]["workspace_removed"] = True
                 self._save(value)
                 self._validate_owner(intent)
