@@ -1589,6 +1589,42 @@ class CleanupOwner:
             + "; the obligation and the claim are retained"
         )
 
+    def _adopt_tip(self, key: str, intent: dict[str, Any], repo: Path) -> None:
+        """Take a commit made after the tip was recorded into the obligation, once its heads are stopped.
+
+        A worker may commit between the settlement request and its stop. Only the tip may differ: any other
+        change of the workspace, its registration or its branch stays the refusal of `_remove_workspace`.
+        The work checks then run on the new tip; a recorded commit that the new tip and every published ref
+        have lost keeps the workspace. An admitted removal keeps the tip its proof names.
+        """
+        identity = intent["identity"]
+        workspace, branch = identity.get("workspace"), identity.get("branch")
+        if (
+            not workspace
+            or not branch
+            or intent["progress"].get("removal_started")
+            or not Path(workspace).exists()
+            or _ref_tip(repo, branch) in {"", identity["tip"]}
+        ):
+            return
+        with self.admission(intent["task"], intent=intent):
+            fresh = _identity(repo, workspace, branch.removeprefix("refs/heads/"))
+            if fresh != {**identity, "tip": fresh["tip"]}:
+                return
+            kept = _read_git(repo, "merge-base", "--is-ancestor", identity["tip"], fresh["tip"])
+            if kept.returncode == 1 and not self._published(repo, identity["tip"]):
+                # A reset or a rewrite: only the reflog that a removal deletes still names that commit.
+                raise Preserved(
+                    "branch moved off unpublished commit " + identity["tip"] + "; workspace retained",
+                    verified=True,
+                )
+            if kept.returncode not in {0, 1}:
+                raise HostError("cleanup commit retention evidence is unreadable")
+            if self._planned is None:
+                self.journal.adopt_tip(key, intent, fresh["tip"])
+            intent["identity"] = fresh
+            intent.pop("commit_proof", None)
+
     def _remove_workspace(self, intent: dict[str, Any], repo: Path) -> None:
         self._provenance("cleanup-before-worktree-remove")
         identity = intent["identity"]
@@ -1662,6 +1698,17 @@ class CleanupOwner:
             )
             self._plan_removed.add(workspace)
             return
+        if self._reviewed is not None:
+            # A targeted replay removes only the workspace its operator reviewed, at the reviewed tip.
+            reviewed = [
+                effect["identity"]["tip"]
+                for effect in self._reviewed["effects"]
+                if effect["effect"] == "remove-worktree"
+            ]
+            if reviewed != [identity["tip"]]:
+                raise HostError(
+                    "cleanup workspace removal differs from the reviewed manifest; nothing was removed"
+                )
         allowance = _allowance()
         if allowance is not None:
             # No new destructive stage starts in the allowance's last moments.
@@ -1964,6 +2011,7 @@ class CleanupOwner:
                 repo, base = self._binding(intent)
                 if not intent["identity"].get("workspace"):
                     self._verify_commits(intent, repo)
+                self._adopt_tip(key, intent, repo)
                 self._remove_workspace(intent, repo)
                 intent["progress"]["workspace_removed"] = True
                 self._save(value)

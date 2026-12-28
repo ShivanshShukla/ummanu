@@ -1203,12 +1203,113 @@ class OwnedCleanupTests(unittest.TestCase):
         self.assertFalse(self.workspace.exists())
         self.assertEqual(git(self.repo, "rev-parse", "pipeline/sample-1"), tip)
 
-    def test_changed_head_and_branch_ref_are_preserved(self):
+    def commit_after_a_refused_stop(self, *, publish: bool) -> tuple[str, str]:
+        """The worker survives its first stop and commits after the settlement recorded the tip."""
+        self.head()
         key = self.request()
-        (self.workspace / "file").write_text("changed")
-        git(self.workspace, "commit", "-am", "changed")
+        self.stop_failure = True
+        self.assertEqual(self.owner.replay_one(key)["status"], "pending")
+        (self.workspace / "file").write_text("late work")
+        git(self.workspace, "commit", "-am", "late work")
+        tip = git(self.workspace, "rev-parse", "HEAD")
+        if publish:
+            git(self.repo, "update-ref", "refs/remotes/origin/pipeline/sample-1", tip)
+        self.assertEqual(self.owner.replay_one(key)["status"], "pending")
+        self.assertEqual(self.owner.journal.load_intent(key)["identity"]["tip"], self.base)
+        self.stop_failure = False
+        return key, tip
+
+    def test_a_commit_made_before_the_stop_settles_at_the_new_tip(self):
+        key, tip = self.commit_after_a_refused_stop(publish=True)
+        git(self.repo, "merge", "--ff-only", "pipeline/sample-1")
         result = self.owner.replay_one(key)
-        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["status"], "completed", result["reason"])
+        self.assertEqual(self.owner.journal.load_intent(key)["identity"]["tip"], tip)
+        self.assertFalse(self.workspace.exists())
+        self.assertEqual(self.owner._unsettled_cards("sprint:1"), [])
+
+    def test_an_unpublished_commit_made_before_the_stop_is_preserved(self):
+        key, tip = self.commit_after_a_refused_stop(publish=False)
+        result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "preserved", result["reason"])
+        self.assertIn("unpublished commits", result["reason"])
+        self.assertTrue(result["progress"]["preservation_verified"])
+        self.assertTrue(self.workspace.exists())
+        self.assertEqual(git(self.repo, "rev-parse", "pipeline/sample-1"), tip)
+        self.assertEqual(self.owner._unsettled_cards("sprint:1"), [])
+
+    def test_a_branch_reset_off_an_unpublished_commit_keeps_the_workspace(self):
+        (self.workspace / "file").write_text("only here")
+        git(self.workspace, "commit", "-am", "only here")
+        recorded = git(self.workspace, "rev-parse", "HEAD")
+        key = self.request()
+        git(self.workspace, "reset", "--hard", self.base)
+        result = self.owner.replay_one(key)
+        self.assertEqual(result["status"], "preserved", result["reason"])
+        self.assertIn(recorded, result["reason"])
+        self.assertTrue(self.workspace.exists())
+        # Once a published ref holds that commit, the branch may leave it behind.
+        git(self.repo, "update-ref", "refs/remotes/origin/saved", recorded)
+        self.assertEqual(self.owner.replay_one(key)["status"], "completed")
+
+    def test_a_new_tip_never_excuses_another_change_of_the_workspace(self):
+        key, _tip = self.commit_after_a_refused_stop(publish=True)
+        with self.subTest("uncommitted work"):
+            (self.workspace / "file").write_text("not committed")
+            result = self.owner.replay_one(key)
+            self.assertEqual(result["status"], "preserved", result["reason"])
+            self.assertIn("dirty tracked or untracked work", result["reason"])
+            git(self.workspace, "checkout", "--", "file")
+        with self.subTest("another branch"):
+            git(self.workspace, "checkout", "--detach")
+            git(self.workspace, "commit", "--allow-empty", "-m", "detached")
+            git(self.repo, "update-ref", "refs/heads/pipeline/sample-1", self.base)
+            self.assertEqual(self.owner.replay_one(key)["status"], "pending")
+        self.assertTrue(self.workspace.exists())
+
+    def test_a_reviewed_replay_refuses_a_tip_the_manifest_did_not_name(self):
+        self.head()
+        key = self.request()
+
+        def commit(body):
+            (self.workspace / "file").write_text(body)
+            git(self.workspace, "commit", "-am", body)
+            git(self.repo, "update-ref", "refs/remotes/origin/pipeline/sample-1", "pipeline/sample-1")
+            return git(self.workspace, "rev-parse", "HEAD")
+
+        reviewed = commit("before the review")
+        before = journal_bytes(self.owner.journal)
+        entry = self.entry(self.owner.inventory(project="sample"), key)
+        (removal,) = [effect for effect in entry["effects"] if effect["effect"] == "remove-worktree"]
+        self.assertEqual(removal["identity"]["tip"], reviewed)
+        self.assertEqual(journal_bytes(self.owner.journal), before)
+
+        def stop(run, initiator):
+            commit("while the head stops")
+            return self.stop(run, initiator)
+
+        self.backend.stop = stop
+        (result,) = self.owner.replay_targets("sample", [(key, entry["digest"])])
+        self.assertEqual(result["status"], "pending", result["reason"])
+        self.assertIn("differs from the reviewed manifest", result["reason"])
+        self.assertTrue(self.workspace.exists())
+
+    def test_a_reviewed_replay_that_named_no_removal_removes_nothing(self):
+        self.head()
+        key = self.request()
+        (self.workspace / "file").write_text("dirty at the review")
+        entry = self.entry(self.owner.inventory(project="sample"), key)
+        self.assertEqual(entry["outcome"], "preserved", entry["reason"])
+
+        def stop(run, initiator):
+            git(self.workspace, "commit", "-am", "published while the head stops")
+            git(self.repo, "update-ref", "refs/remotes/origin/pipeline/sample-1", "pipeline/sample-1")
+            return self.stop(run, initiator)
+
+        self.backend.stop = stop
+        (result,) = self.owner.replay_targets("sample", [(key, entry["digest"])])
+        self.assertEqual(result["status"], "pending", result["reason"])
+        self.assertIn("differs from the reviewed manifest", result["reason"])
         self.assertTrue(self.workspace.exists())
 
     def test_foreign_claim_and_replacement_precede_every_effect(self):
@@ -4110,7 +4211,12 @@ class OwnedCleanupTests(unittest.TestCase):
 
         def changed_head():
             git(self.workspace, "commit", "--quiet", "--allow-empty", "-m", "moved HEAD")
-            return lambda: git(self.workspace, "reset", "--quiet", "--soft", self.base)
+
+            def restore():
+                # The commit the cleanup took over stays published when the branch leaves it.
+                git(self.repo, "update-ref", "refs/remotes/origin/moved", "pipeline/sample-1")
+                git(self.workspace, "reset", "--quiet", "--soft", self.base)
+            return restore
 
         def changed_admin():
             admin = Path(self.owner.journal.intent(key)["identity"]["admin"])
@@ -4123,7 +4229,7 @@ class OwnedCleanupTests(unittest.TestCase):
             return lambda: self.task.update(state="done")
 
         cases = (("foreign claim", foreign_claim, "pending"), ("live head", live_head, "pending"),
-                 ("changed HEAD", changed_head, "pending"), ("changed admin", changed_admin, "pending"),
+                 ("changed HEAD", changed_head, "preserved"), ("changed admin", changed_admin, "pending"),
                  ("active card", active, "pending"))
         for named, introduce, status in cases:
             with self.subTest(named=named):
