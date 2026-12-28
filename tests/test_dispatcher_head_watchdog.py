@@ -20,6 +20,7 @@ from ummanu.dispatch.launch import bring_up_failure_class
 from ummanu.dispatch.review import _review_chain_switch, prompt_review_verdict
 from ummanu.dispatch.types import STOPPED_BY_WATCHDOG, HostError
 from ummanu.dispatch.watchdog import INITIAL_OUTPUT_STALL_DEFAULT, idle_stall_seconds, stall_seconds
+from ummanu.runtime.provider_errors import KIND_QUOTA, ProviderError
 from ummanu.web.page_card import _timeline
 from ummanu.webproto.journal import CommittedAudit
 
@@ -631,10 +632,62 @@ class DispatcherHeadWatchdogTests(DispatcherRuntimeCase, unittest.TestCase):
 
         self._rewind_wait("worker", seconds=stall_seconds("worker") + 60)
         self.assertEqual(self.tick()["action"], "worker-unobserved-wait-escalated")
-        self._rewind_wait("worker", seconds=60)
         self.host.worker_status_error = HostError("another inventory failure")
-        self.assertEqual(self.tick()["action"], "worker-unobserved-wait-escalated")
+        self.assertEqual(self._tick_later(60)["action"], "worker-unobserved-wait-escalated")
         self.assertEqual(self._operator_escalations(), 1)
+
+    def _tick_later(self, seconds: float) -> dict:
+        with mock.patch("time.time", return_value=time.time() + seconds):
+            return self.tick()
+
+    def _lose_past_the_ceiling(self, kind: str) -> None:
+        setattr(self.host, f"{kind}_status_error", HostError("terminal list unavailable"))
+        self.assertEqual(self.tick()["action"], f"{kind}-runtime-unavailable")
+        for minutes in (1, 2):
+            lost = self._tick_later(stall_seconds(kind) + 60 * minutes)
+            self.assertEqual(lost["action"], f"{kind}-unobserved-wait-escalated")
+        setattr(self.host, f"{kind}_status_error", None)
+
+    def _fail_on_the_provider(self, kind: str) -> None:
+        run_id = self._record_of().role_head_run(kind)["run_id"]
+        self.host.failed_runs = {run_id: ProviderError(KIND_QUOTA, 429, "usage limit", at=time.time())}
+
+    def test_each_wait_of_one_attempt_that_passes_the_ceiling_is_escalated(self) -> None:
+        self.catalog.profiles["codex"]["fallback"] = ["claude-opus"]
+        self.start_dispatcher()
+        self.tick()
+        self.tick()
+        self._lose_past_the_ceiling("worker")
+        self.assertEqual(self._operator_escalations(), 1)
+
+        self.assertEqual(self.tick()["action"], "waiting-worker-report")
+        self._lose_past_the_ceiling("worker")
+        self.assertEqual(self._operator_escalations(), 2, "the same head was lost again")
+
+        self._fail_on_the_provider("worker")
+        self.assertEqual(self.tick()["action"], "worker-provider-fallback")
+        self._lose_past_the_ceiling("worker")
+        self.assertEqual(self._operator_escalations(), 3, "the replacement head was lost")
+
+    def test_a_reviewer_relaunched_after_a_failed_replacement_starts_a_new_wait(self) -> None:
+        self.catalog.profiles["codex-reviewer"]["fallback"] = ["claude-opus"]
+        self.start_dispatcher()
+        self._run_worker_to_validate()
+        self.assertEqual(self.tick()["action"], "review-started")
+        self.tick()
+        self._lose_past_the_ceiling("review")
+        self.assertEqual(self._operator_escalations(), 1)
+
+        self._fail_on_the_provider("review")
+        self.host.fail_review_error = HostError("orca terminal split failed: terminal_exited")
+        self.assertEqual(self.tick()["action"], "review-infrastructure-retry")
+        self.host.fail_review_error = None
+        # The stopped reviewer's pane is gone; recovery must launch, not adopt it.
+        self.host.review_status_result = {"known": True, "live": False, "reason": "missing-terminal"}
+        self.assertEqual(self.tick()["action"], "review-restarted")
+        self.host.review_status_result = None
+        self._lose_past_the_ceiling("review")
+        self.assertEqual(self._operator_escalations(), 2)
 
     def test_worker_mismatch_checks_the_journal_and_escalates_once(self) -> None:
         self.start_dispatcher()
@@ -654,9 +707,8 @@ class DispatcherHeadWatchdogTests(DispatcherRuntimeCase, unittest.TestCase):
         setattr(self.host, f"{kind}_status_result", status)
         self.assertEqual(self.tick()["action"], f"{kind}-heartbeat-identity-mismatch")
         self._rewind_wait(kind, seconds=stall_seconds(kind) + 60)
-        for _ in range(2):
-            self.assertEqual(self.tick()["action"], f"{kind}-unobserved-wait-escalated")
-            self._rewind_wait(kind, seconds=60)
+        for seconds in (0, 60):
+            self.assertEqual(self._tick_later(seconds)["action"], f"{kind}-unobserved-wait-escalated")
         self.assertEqual(self._operator_escalations(), 1)
 
         run_id = self._record_exit(kind)
