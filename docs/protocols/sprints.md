@@ -513,6 +513,10 @@ If the current card is outside Done and Post-merge CI, the watch keeps reading a
 actual merge result, then retires without settlement or after-merge enqueue. The committed result
 remains evidence; a Blocked or reworked card receives no completion authority from that watch.
 
+A merge whose production activation was refused is watched apart, under `post_merge_result_watches`: its
+result is published on the card and the sprint and the watch ends, whatever the card does meanwhile. It
+authorizes no release, settles nothing and asks for no manual disposition.
+
 Pending stays Post-merge CI. Red, absent and timeout publish their result and leave the card there
 without a worker, automatic rework, hotfix or ignore. No role can use generic `task move` to enter
 or leave this wait, except the admitted dispatcher release into it. A published non-green watch can
