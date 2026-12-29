@@ -36,6 +36,7 @@ from tests.fakes.dispatcher import dispatcher_seed
 from tests.fakes.tasks import SEED_COLUMN
 from tests.sql_backend_fixtures import card_store
 from tests.support.dead_pid import dead_pid
+from ummanu._fsutil import try_file_lock
 from ummanu.cli import main
 from ummanu.config import validate
 from ummanu.runtime.head.identity import publish_heartbeat
@@ -63,6 +64,7 @@ from ummanu.webproto import (
     store_io,
     workspaces,
 )
+from ummanu.webproto.admission import admit
 from ummanu.webproto.agents import AGENT_STATES
 from ummanu.webproto.boundary import GUARDED, IMPLEMENTATION_FAILURES, ProtocolBoundary, operations
 from ummanu.webproto.errors import (
@@ -466,6 +468,41 @@ class IdempotencyTests(ProductRuntimeFixture):
             self.start(request_id="req-second")
         self.assertIn("unsettled product run", str(refused.exception))
         self.assertEqual(len(self.runtime.starts), 1)
+
+    def test_a_start_that_passed_the_gate_beside_another_is_refused_at_its_claim(self) -> None:
+        faster = iter(["req-faster"])
+
+        def beaten(ref, **sources):
+            admission = admit(ref, **sources)
+            for request_id in faster:
+                self.start(request_id=request_id)
+            return admission
+
+        with mock.patch("ummanu.webproto.ops.admit", beaten), self.assertRaises(OwnerConflict) as refused:
+            self.start(request_id="req-slower")
+
+        self.assertIn("unsettled product run", str(refused.exception))
+        self.assertEqual(len(self.runtime.starts), 1)
+        self.assertEqual(len(list((self.data_dir / "webproto" / "workspaces").iterdir())), 1)
+        # The refused request owns nothing, so it is admitted once the card is free.
+        self.assertIsNone(RunStore(self.data_dir).by_request("req-slower"))
+
+    def test_the_claim_asks_for_an_open_run_under_the_store_lock(self) -> None:
+        store = RunStore(self.data_dir)
+        locked: list[bool] = []
+
+        def admitted() -> None:
+            with try_file_lock(store.lock_path) as acquired:
+                locked.append(not acquired)
+
+        store.claim(
+            "req",
+            lambda run_id: ProductRun(
+                run_id=run_id, request_id="req", ref="r", project="p", role="worker", profile=WORKER_PROFILE
+            ),
+            admit=admitted,
+        )
+        self.assertEqual(locked, [True])
 
     def test_a_review_is_idempotent_on_its_own_request_id(self) -> None:
         worker = self._settled_worker()
