@@ -495,6 +495,21 @@ class ReportCase(RecoveryCase):
         self.assertTrue(opened.complete)
         self.assertEqual(self.restored.read_bytes(), self.original.read_bytes())
 
+    def test_a_store_that_lost_its_key_parameters_is_reported_as_incomplete(self) -> None:
+        params = self.source / "secrets" / secret_store.KEY_PARAMS_NAME
+        params.unlink()
+        recovery = secret_recover.recover_secrets(self.source)
+        self.assertEqual((recovery.store_present, recovery.unlocked, recovery.complete), (True, False, False))
+        self.assertEqual(recovery.lost_files, ("secrets/installation-key.json",))
+        self.assertEqual(len(recovery.locked), 3)
+        secret_store.value_path(self.source, "example_url").unlink()
+        recovery = secret_recover.recover_secrets(self.source)
+        self.assertEqual((len(recovery.locked), [entry["id"] for entry in recovery.missing]), (2, ["example_url"]))
+        self.assertIn("installation-key.json", recovery.summary())
+        secret_store.catalog_path(self.source).unlink()
+        recovery = secret_recover.recover_secrets(self.source)
+        self.assertEqual((len(recovery.lost_files), recovery.locked, recovery.store_present), (2, (), True))
+
     def test_a_wrong_phrase_writes_no_key_and_no_env_file(self) -> None:
         subprocess.run(
             ["git", "clone", "--quiet", str(self.source), str(self.target)],

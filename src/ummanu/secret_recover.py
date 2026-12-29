@@ -23,10 +23,12 @@ from ummanu.secret_store import (
     MaterializeResult,
     RecoveryPhraseError,
     SecretStoreStateError,
+    catalog_path,
     damaged_values,
     is_initialized,
     list_secrets,
     load_installation_key,
+    lost_store_files,
     materialize_path,
     materialize_secrets,
     restore_installation_key,
@@ -46,6 +48,8 @@ class SecretRecovery:
     missing: tuple[dict[str, Any], ...] = ()
     damaged: tuple[dict[str, Any], ...] = ()
     withheld: tuple[Path, ...] = ()
+    #: The files a half-lost store lacks; without them no phrase opens it.
+    lost_files: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -64,6 +68,11 @@ class SecretRecovery:
     def summary(self) -> str:
         if not self.store_present:
             return "no secret store in the instance repo"
+        if self.lost_files:
+            return (
+                f"secret store is incomplete: {', '.join(self.lost_files)} missing while other parts of it "
+                "remain, so no secret can be opened; put the missing files back and rerun"
+            )
         if not self.unlocked:
             return (
                 f"store is locked: {len(self.locked)} secret(s) locked, "
@@ -99,6 +108,7 @@ class SecretRecovery:
             "missing": [dict(entry) for entry in self.missing],
             "damaged": [dict(entry) for entry in self.damaged],
             "withheld": [str(path) for path in sorted(self.withheld)],
+            "lost_files": list(self.lost_files),
         }
 
     def render(self) -> list[str]:
@@ -128,16 +138,18 @@ def recover_secrets(
     writes neither the key file nor any env file.
     """
     instance_dir = Path(instance_dir)
-    if not is_initialized(instance_dir):
+    lost = lost_store_files(instance_dir)
+    if not lost and not is_initialized(instance_dir):
         return SecretRecovery(store_present=False, unlocked=False)
 
-    entries = [dict(entry) for entry in list_secrets(instance_dir)]
+    catalogued = not lost or catalog_path(instance_dir).exists()
+    entries = [dict(entry) for entry in list_secrets(instance_dir)] if catalogued else []
     missing = tuple(
         _describe(instance_dir, entry)
         for entry in entries
         if not value_path(instance_dir, entry["id"]).is_file()
     )
-    key = _unlock(instance_dir, phrase, dry_run=dry_run)
+    key = None if lost else _unlock(instance_dir, phrase, dry_run=dry_run)
     if key is None:
         stored = {record["id"] for record in missing}
         return SecretRecovery(
@@ -145,6 +157,7 @@ def recover_secrets(
             unlocked=False,
             locked=tuple(_describe(instance_dir, entry) for entry in entries if entry["id"] not in stored),
             missing=missing,
+            lost_files=lost,
         )
 
     unopened = damaged_values(instance_dir, key)
