@@ -565,7 +565,8 @@ of the outcome and the fact), before anything is delivered, and it is never over
 
 - `target_reached`: the run completed, whatever its conclusion; a run concluding `failure` is still
   `target_reached`, and the result carries the conclusion, `html_url` and timestamps. For a card, the
-  state it reached; for a time, the time;
+  first of the target states it entered since the wait was created, by the card's audit, also when it has
+  left that state again, else the target state it stands in; for a time, the time;
 - `cancelled`: the card carries a cancel (below);
 - `source_unreachable`: GitHub answered 404, 410, or 403 that is not a rate limit (no access); or the
   named card does not exist. Transient errors (no answer, 5xx, 429, a 403 rate limit, a card read that
@@ -579,8 +580,9 @@ a definitive answer and an expired transient window) reaches it as a candidate. 
 first candidate is frozen as it is. At or past the deadline the only outcome frozen is
 `deadline_passed`, with one exception: a `target_reached` whose own source time puts it at or before
 the deadline. That time is the completed run's `updated_at` (a completed run is not updated again
-unless it is rerun, which makes it not completed), the `occurred_at` of the card's latest audited
-transition into the state it reached, or the target time itself. A cancel, a 404/410/403 or a transient
+unless it is rerun, which makes it not completed), the `occurred_at` of the card's first audited
+transition into a target state since the wait was created (its latest one into the state it stands in,
+when there is none), or the target time itself. A cancel, a 404/410/403 or a transient
 window that ran out, observed after the deadline, is `deadline_passed`, never its own outcome; so is a
 run that completed after the deadline however long the dispatcher was away. The result then records
 what was seen after the deadline (`seen_after_deadline`).

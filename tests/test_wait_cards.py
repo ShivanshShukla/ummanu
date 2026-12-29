@@ -883,6 +883,38 @@ class TargetReachedTests(DispatcherCase):
         self.assertEqual(self.tick()["action"], "wait-target-reached")
         self.assertEqual(self.board.wait_state().result["summary"], "the time 2026-09-27T12:30:00Z arrived")
 
+    def test_a_state_the_card_only_passed_through_counts_from_the_creation_of_the_wait(self) -> None:
+        self.arrange(
+            spec(card="ummanu-7", states="blocked,done"), plain_doc("ummanu-7", state="validate")
+        )
+        self.board.transition("ummanu-7", "blocked", "2026-09-27T11:50:00Z")
+        self.board.transition("ummanu-7", "validate", "2026-09-27T11:55:00Z")
+        self.assertEqual(self.claim()["action"], "wait-waiting")
+        self.board.transition("ummanu-7", "blocked", "2026-09-27T12:10:00Z")
+        self.board.transition("ummanu-7", "ready", "2026-09-27T12:10:20Z")
+        self.board.transition("ummanu-7", "blocked", "2026-09-27T12:20:00Z")
+        self.board.transition("ummanu-7", "ready", "2026-09-27T12:20:20Z")
+        self.assertEqual(self.tick()["action"], "wait-target-reached")
+        result = self.board.wait_state().result
+        self.assertEqual(
+            result["fact"], {"ref": "ummanu-7", "state": "blocked", "entered_at": "2026-09-27T12:10:00Z"}
+        )
+        self.assertEqual(result["summary"], "ummanu-7 reached blocked at 2026-09-27T12:10:00Z and is now ready")
+
+    def test_a_result_names_the_column_a_card_moved_on_to_and_an_unreadable_audit_is_an_error(self) -> None:
+        self.arrange(
+            spec(card="ummanu-7", states="blocked,done"), plain_doc("ummanu-7", state="validate")
+        )
+        self.claim()
+        self.board.transition("ummanu-7", "blocked", "2026-09-27T12:10:00Z")
+        self.board.transition("ummanu-7", "ready", "2026-09-27T12:10:20Z")
+        with mock.patch.object(self.board, "events", side_effect=TaskError("backend_unavailable", "down", 1)):
+            self.assertEqual(self.tick()["action"], "wait-waiting")
+        self.assertIn("audit of card ummanu-7 could not be read", self.board.wait_state().error)
+        self.board.transition("ummanu-7", "done", "2026-09-27T12:15:00Z")
+        self.tick()
+        self.assertTrue(self.board.wait_state().result["summary"].endswith("and is now done"))
+
     def test_the_first_terminal_fact_stands(self) -> None:
         self.arrange(
             spec(returns=(f"po-session:{SESSION}",)),
