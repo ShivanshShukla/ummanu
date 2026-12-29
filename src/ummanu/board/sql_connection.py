@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from ummanu.board import schema_gate
+from ummanu.dispatch.ownership import LockWaitExpired, board_transaction
 from ummanu.kernel.errors import TaskError
 
 #: The most connections one client holds open at once (§5.6). The web serves each request on its own
@@ -474,6 +475,10 @@ class SqlConnectionMixin:
             try:
                 with self._transaction():
                     yield
+            except LockWaitExpired as exc:
+                if self._depth:
+                    raise  # the outermost transaction rolls back and answers.
+                raise TaskError("backend_unavailable", str(exc), 1) from None
             finally:
                 self._transaction_lock.release()
 
@@ -506,6 +511,9 @@ class SqlConnectionMixin:
         if self._connection is not None and _unusable(self._connection):
             self._discard()
         self._depth = 1
+        # Ends before the after-commit work, whose waits can no longer roll anything back.
+        marked = contextlib.ExitStack()
+        marked.enter_context(board_transaction())
         self._local.on_commit = []
         suspect = False
         try:
@@ -548,6 +556,7 @@ class SqlConnectionMixin:
                 self._add_shared_lane(name)
         finally:
             self._depth = 0
+            marked.close()
             committed_work, self._local.on_commit = self._local.on_commit, None
             self._local.staged = self._local.lanes_added = None
             # Nothing may reuse a connection that died or whose rollback failed (§5.6).
