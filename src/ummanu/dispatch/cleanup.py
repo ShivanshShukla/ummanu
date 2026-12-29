@@ -60,6 +60,7 @@ from ummanu.dispatch.cleanup_journal import (
     _terminal as _terminal,
     _valid_intent as _valid_intent,
     cleanup_record as cleanup_record,
+    move_tip,
 )
 from ummanu.dispatch.ownership import (
     _ALLOWANCE as _ALLOWANCE,
@@ -590,8 +591,9 @@ class CleanupOwner:
             if Path(record.workspace).absolute() == expected.absolute():
                 try:
                     identity = _identity(Path(binding["repo"]), record.workspace, "pipeline/" + reference)
-                except HostError:
-                    # Unknown and legacy records are still journaled; without proof no effect is authorized.
+                except (HostError, OSError, ValueError, subprocess.SubprocessError):
+                    # Unknown and legacy records, and a checkout that is just being removed, are still
+                    # journaled; without proof no effect is authorized.
                     pass
         return identity
 
@@ -638,6 +640,20 @@ class CleanupOwner:
             "state": state,
         }
         return key
+
+    def identity_conflict(self, reference: str, record: Any) -> str:
+        """Why the record's checkout is not the one its live attempt recorded, or "" when it is."""
+        if not record.workspace or not Path(record.workspace).exists():
+            return ""
+        intent = self.journal.load_intent(_intent_key(reference, str(record.attempt_id or "")))
+        if intent is None or intent["disposition"] != "owned" or not intent.get("identity_conflict"):
+            return ""
+        return (
+            f"the checkout {record.workspace} is not the one recorded for this attempt "
+            f"({', '.join(intent['identity_conflict']['changed'])} differ), so cleanup will keep it. The card goes on "
+            "working in it; to give it a clean owner, move the card to Blocked, wait for its heads to "
+            "stop, and move it back to Ready"
+        )
 
     def cleanup(self, task: dict[str, Any], record: Any, disposition: str) -> dict[str, Any]:
         key = self.remember(task, record)
@@ -848,6 +864,10 @@ class CleanupOwner:
             if intent["progress"].get("workspace_removed")
             else fields
         )
+        # A live attempt whose checkout was cut again by hand also journaled the one it went on in.
+        went_on = (intent.get("identity_conflict") or {}).get("identity")
+        if went_on and replacement and all(went_on.get(f) == replacement.get(f) for f in fields):
+            identity = went_on
         expected = self.data_dir / "workspaces" / task["project"] / record["worker"]
         binding = self.runtime.catalog.binding(task["project"])
         if (
@@ -1549,14 +1569,15 @@ class CleanupOwner:
 
     def _shared_removal_proof(self, intent: dict[str, Any]) -> str:
         """The intent of this card that already removed exactly this workspace, or ""."""
-        identity = intent["identity"]
+        conflict = intent.get("identity_conflict")
+        mine = [intent["identity"], *([conflict["identity"]] if conflict else [])]
         fields = ("repo", "common", "workspace", "device", "inode", "admin", "gitfile", "branch")
         for key, other in self.journal.read()["intents"].items():
             if (
                 other["task"]["id"] == intent["task"]["id"]
                 and other["progress"].get("workspace_removed")
                 and other.get("identity")
-                and all(other["identity"].get(field) == identity.get(field) for field in fields)
+                and any(all(other["identity"].get(f) == own.get(f) for f in fields) for own in mine)
             ):
                 return key
         return ""
@@ -1770,6 +1791,14 @@ class CleanupOwner:
         have lost keeps the workspace. An admitted removal keeps the tip its proof names.
         """
         identity = intent["identity"]
+        # In a checkout cut again by hand the live attempt went on journaling its tip beside the identity.
+        went_on = (intent.get("identity_conflict") or {}).get("identity") or identity
+        if went_on["tip"] != identity["tip"] and not intent["progress"].get("removal_started"):
+            with self.admission(intent["task"], intent=intent):
+                if self._planned is None:
+                    self.journal.adopt_tip(key, intent, went_on["tip"])
+                move_tip(intent, went_on["tip"])
+                identity = intent["identity"]
         workspace, branch = identity.get("workspace"), identity.get("branch")
         if (
             not workspace
@@ -1794,8 +1823,7 @@ class CleanupOwner:
                 raise HostError("cleanup commit retention evidence is unreadable")
             if self._planned is None:
                 self.journal.adopt_tip(key, intent, fresh["tip"])
-            intent["identity"] = fresh
-            intent.pop("commit_proof", None)
+            move_tip(intent, fresh["tip"])
 
     def _remove_workspace(self, intent: dict[str, Any], repo: Path) -> None:
         self._provenance("cleanup-before-worktree-remove")
@@ -1851,7 +1879,13 @@ class CleanupOwner:
                 repo, workspace, identity["branch"].removeprefix("refs/heads/") if identity["branch"] else ""
             )
             if fresh != identity:
-                raise HostError("cleanup workspace, registration or HEAD changed")
+                hint = (
+                    "; another checkout stands at " + workspace + ": once the card is finished, save what "
+                    "it holds and remove it with `git worktree remove`"
+                    if intent.get("identity_conflict")
+                    else ""
+                )
+                raise HostError("cleanup workspace, registration or HEAD changed" + hint)
             dirty, ignored = self._dirty(intent, path)
             try:
                 if dirty:

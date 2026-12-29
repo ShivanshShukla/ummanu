@@ -590,6 +590,8 @@ def _production_tick_with_snapshot(
     ):
         outcomes, errors, blocked_scopes = _advance_active(runtime, records, payload, active_tasks)
     note_tick_handoff(handoff)
+    with _recorded_step(errors):
+        outcomes += _workspace_conflicts(runtime, records)
     outcomes = (
         cleanup_outcomes + usage_outcomes + outcome_outcomes + fence_outcomes + reconcile_outcomes + outcomes
     )
@@ -1301,7 +1303,19 @@ def _reconcile_production(
             closed = card(ref)
             if closed is None:
                 continue
-            cleanup = runtime.cleanup.cleanup(closed, record, "inactive")
+            try:
+                cleanup = runtime.cleanup.cleanup(closed, record, "inactive")
+            except Exception as exc:  # noqa: BLE001 - one record's failure is recorded, never ends the tick
+                outcomes.append(
+                    {
+                        "status": "degraded",
+                        "step": "owned-cleanup",
+                        "ref": ref,
+                        "action": "cleanup-failed",
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
             outcomes.append(
                 {
                     "step": "owned-cleanup",
@@ -1374,6 +1388,29 @@ def _reconcile_production(
                     "reason": "card left the active dispatcher cycle",
                     "card_state": state,
                     "divergence_ids": closed_ids,
+                }
+            )
+    return outcomes
+
+
+def _workspace_conflicts(runtime: Any, records: dict[str, DispatcherRecord]) -> list[dict[str, Any]]:
+    """One degraded outcome per live card whose checkout is not the one its attempt recorded."""
+    if not isinstance(runtime.host, CommandHostRuntime) or runtime.host.mode != "real":
+        return []
+    outcomes: list[dict[str, Any]] = []
+    for ref, record in sorted(records.items()):
+        try:
+            action, reason = "workspace-identity-conflict", runtime.cleanup.identity_conflict(ref, record)
+        except HostError as exc:
+            action, reason = "workspace-identity-unread", str(exc)
+        if reason:
+            outcomes.append(
+                {
+                    "status": "degraded",
+                    "step": "owned-cleanup",
+                    "ref": ref,
+                    "action": action,
+                    "reason": reason,
                 }
             )
     return outcomes

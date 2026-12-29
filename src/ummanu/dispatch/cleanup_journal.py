@@ -254,6 +254,23 @@ def _compact_record_runs(record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+# What makes a workspace the recorded one. `tip` and `admin_head` move with the worker's own commits.
+_OWNERSHIP_FIELDS = (
+    "repo",
+    "common",
+    "workspace",
+    "device",
+    "inode",
+    "admin",
+    "gitfile",
+    "branch",
+    "admin_device",
+    "admin_inode",
+    "admin_gitdir",
+    "admin_commondir",
+)
+
+
 def cleanup_record(record: dict[str, Any]) -> dict[str, Any]:
     """The projection of a dispatcher record an obligation keeps (see `_RECORD_KEPT`)."""
     kept = {field: record[field] for field in _RECORD_KEPT if field in record}
@@ -262,6 +279,14 @@ def cleanup_record(record: dict[str, Any]) -> dict[str, Any]:
         kept["launch_intent"] = {"head_run": launch["head_run"]} if "head_run" in launch else {}
     # Compacted before the copy, so the dropped launch telemetry is never copied.
     return copy.deepcopy(_compact_record_runs(kept))
+
+
+def move_tip(intent: dict[str, Any], tip: str) -> None:
+    """Record `tip` as the one to prove, also beside a conflicting checkout, so no replay moves it back."""
+    intent["identity"] = {**intent["identity"], "tip": tip}
+    if conflict := intent.get("identity_conflict"):
+        intent["identity_conflict"] = {**conflict, "identity": {**conflict["identity"], "tip": tip}}
+    intent.pop("commit_proof", None)
 
 
 def _compact_intent(intent: dict[str, Any]) -> None:
@@ -830,25 +855,17 @@ class CleanupJournal:
             "disposition": "owned",
         }
         if identity is not None:
-            if intent.get("identity"):
-                old = intent["identity"]
-                for field in (
-                    "repo",
-                    "common",
-                    "workspace",
-                    "device",
-                    "inode",
-                    "admin",
-                    "gitfile",
-                    "branch",
-                    "admin_device",
-                    "admin_inode",
-                    "admin_gitdir",
-                    "admin_commondir",
-                ):
-                    if old.get(field) != identity.get(field):
-                        raise HostError("cleanup ownership changed within the recorded attempt")
-            intent["identity"] = identity
+            old = intent.get("identity") or identity
+            changed = [field for field in _OWNERSHIP_FIELDS if old.get(field) != identity.get(field)]
+            if changed and disposition != "owned":
+                raise HostError("cleanup ownership changed within the recorded attempt")
+            if changed:
+                # Another checkout stands at the recorded path. The first identity stays, so no replay
+                # removes this one; the live attempt still journals its record and heads.
+                intent["identity_conflict"] = {"changed": changed, "identity": identity}
+            else:
+                intent.pop("identity_conflict", None)
+                intent["identity"] = identity
         intent["record"] = record
         launch = record.get("launch_intent") or {}
         for head in (
@@ -902,8 +919,7 @@ class CleanupJournal:
             stored.get(field) != intent.get(field) for field in ("identity", "record", "disposition")
         ):
             raise HostError("cleanup intent ownership changed while work was unlocked")
-        stored["identity"] = {**stored["identity"], "tip": tip}
-        stored.pop("commit_proof", None)
+        move_tip(stored, tip)
         with self.targeted({key}):
             self.save(value)
 
