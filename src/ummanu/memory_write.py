@@ -102,9 +102,10 @@ def propose_memory_fact(
     _ensure_proposer_actor(actor)
     scope_dir = _scope_dir(scope)
     slug = _clean_slug(slug)
-    supersede_ids = _normalize_supersedes(scope_dir, supersedes or [])
+    raw = _read_fact_file(fact_file)
+    supersede_ids = _normalize_supersedes(scope_dir, supersedes or _declared_supersedes(raw))
     fact_text, fact_source = _prepare_fact_text(
-        fact_file,
+        raw,
         actor=actor,
         source=source,
         tags=tags or [],
@@ -206,7 +207,7 @@ def supersede_memory_fact(
     if not supersede_ids:
         raise MemoryValidationError("supersede requires at least one superseded fact")
     fact_text, fact_source = _prepare_fact_text(
-        fact_file,
+        _read_fact_file(fact_file),
         actor=actor,
         source=source,
         tags=tags or [],
@@ -402,15 +403,16 @@ def _normalize_supersedes(scope_dir: str, supersedes: list[str]) -> tuple[str, .
     return tuple(normalized)
 
 
-def _prepare_fact_text(
-    fact_file: Path,
-    *,
-    actor: str,
-    source: str | None,
-    tags: list[str],
-    pinned: bool,
-    supersedes: tuple[str, ...],
-) -> tuple[str, str]:
+def _declared_supersedes(raw: str) -> list[str]:
+    """The facts the file's own `supersedes` key replaces; the option overrides it."""
+    declared = _split_fact(raw)[0].get("supersedes")
+    items = [declared] if isinstance(declared, str) else declared or []
+    if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+        raise MemoryValidationError("fact supersedes must be text or a flat list of fact ids")
+    return items
+
+
+def _read_fact_file(fact_file: Path) -> str:
     try:
         raw = fact_file.expanduser().read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -421,7 +423,18 @@ def _prepare_fact_text(
         raise MemoryValidationError(f"could not decode fact file {fact_file}: {exc}") from None
     if not raw.strip():
         raise MemoryValidationError("fact file is empty")
+    return raw
 
+
+def _prepare_fact_text(
+    raw: str,
+    *,
+    actor: str,
+    source: str | None,
+    tags: list[str],
+    pinned: bool,
+    supersedes: tuple[str, ...],
+) -> tuple[str, str]:
     metadata, body = _split_fact(raw)
     fact_source = source or str(metadata.get("source") or "")
     if not fact_source:
