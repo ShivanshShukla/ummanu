@@ -143,6 +143,16 @@ class SetResult:
     path: Path
     commit: str
     created: bool
+    environment: str | None = None
+    materialize: dict[str, Any] | None = None
+
+
+class Unset:
+    """A flag the caller left out; an existing secret keeps its stored value for it."""
+
+
+# The CLI sends this when `--environment`/`--materialize` was not given.
+UNSET = Unset()
 
 
 @dataclass(frozen=True)
@@ -717,16 +727,18 @@ def set_secret(
     scope: str,
     purpose: str,
     actor: str,
-    environment: str | None = None,
-    materialize: dict[str, Any] | None = None,
+    environment: str | None | Unset = UNSET,
+    materialize: dict[str, Any] | None | Unset = UNSET,
 ) -> SetResult:
-    """Seal one value and record its metadata, as one all-or-nothing store write."""
+    """Seal one value and record its metadata, as one all-or-nothing store write.
+
+    For an existing secret, `environment` and `materialize` left as `UNSET` keep the stored
+    values; an explicit `None` removes the binding (`--materialize none`).
+    """
     actor = _clean_actor(actor)
     secret_id = _clean_secret_id(secret_id)
     scope = _clean_scope(scope)
     purpose = _clean_purpose(purpose)
-    environment = _clean_environment(environment)
-    materialize = _clean_materialize(materialize)
     _check_value(value)
 
     instance_dir = _live_root(instance_dir)
@@ -737,6 +749,13 @@ def set_secret(
         catalog = load_catalog(instance_dir)
         entries = {entry["id"]: dict(entry) for entry in catalog["secrets"]}
         existing = entries.get(secret_id)
+        stored_entry = existing or {}
+        if environment is UNSET:
+            environment = stored_entry.get("environment")
+        if materialize is UNSET:
+            materialize = stored_entry.get("materialize")
+        environment = _clean_environment(environment)
+        materialize = _clean_materialize(materialize)
         entries[secret_id] = _entry(
             secret_id,
             scope=scope,
@@ -760,6 +779,8 @@ def set_secret(
                 path=value_path(instance_dir, secret_id),
                 commit=store_revision(instance_dir),
                 created=False,
+                environment=entries[secret_id].get("environment"),
+                materialize=entries[secret_id].get("materialize"),
             )
 
         catalog_text = _catalog_text(catalog)
@@ -779,6 +800,8 @@ def set_secret(
         path=value_path(instance_dir, secret_id),
         commit=revision,
         created=existing is None,
+        environment=entries[secret_id].get("environment"),
+        materialize=entries[secret_id].get("materialize"),
     )
 
 
