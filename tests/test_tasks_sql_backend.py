@@ -815,6 +815,42 @@ class SqlTaskWriterTests(SqlBoardCase):
         self.assertEqual((card["state"], card["description"] == "late"), ("in_progress", False))
         self.assertNothingSurvived("rq-edit")
 
+    def test_an_edit_of_an_archived_card_is_refused_and_pre_archive_replay_still_succeeds(self) -> None:
+        self._set_metadata("ummanu-468", claim="")
+        before = self.writer.edit(
+            role="po",
+            actor="po",
+            reference="ummanu-468",
+            title="Before archive",
+            request_id="rq-edit-before-archive",
+        )
+        self.writer.archive(role="po", actor="po", reference="ummanu-468", reason="old")
+        for state in ("issues", "ready", "blocked"):
+            with self.subTest(state=state):
+                self._place("ummanu-468", state)
+                request_id = f"rq-edit-archived-{state}"
+                with self.assertRaisesRegex(TaskError, "archived") as raised:
+                    self.writer.edit(
+                        role="po",
+                        actor="po",
+                        reference="ummanu-468",
+                        title="After archive",
+                        request_id=request_id,
+                    )
+                self.assertEqual(raised.exception.code, "edit_forbidden")
+                card = self.reader.show("ummanu-468")
+                self.assertEqual((card["closed"], card["state"], card["title"]), (True, state, "Before archive"))
+                self.assertNothingSurvived(request_id)
+        replayed = self.writer.edit(
+            role="po",
+            actor="po",
+            reference="ummanu-468",
+            title="Before archive",
+            request_id="rq-edit-before-archive",
+        )
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(replayed["event_id"], before["event_id"])
+
     def test_a_claim_with_a_stale_head_override_is_refused(self) -> None:
         self._set_metadata("ummanu-468", claim="")
         initial = self.reader.show("ummanu-468")

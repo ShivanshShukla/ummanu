@@ -1730,6 +1730,7 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
             values["slug"] = slug
         if base_branch:
             values["base_branch"] = base_branch
+
         def check_overrides(latest: dict[str, Any]) -> None:
             routing = latest.get("routing") or {}
             if expected_head_override is not None:
@@ -2367,8 +2368,10 @@ class TaskWriter(TaskCreationMixin, DispatcherTaskWrites, SprintGuardMixin, Reco
 
         def mutation(task: dict[str, Any]) -> Any:
             # The staged request holds the store's request lock, which every claim and move takes too, so
-            # only this read is safe from a claim that committed after the caller's.
-            if self.reader.show(reference)["state"] not in EDITABLE_STATES:
+            # only this read is safe from a claim or archive that committed after the caller's.
+            latest = self.reader.show(reference)
+            _check_open(latest, "edit_forbidden")
+            if latest["state"] not in EDITABLE_STATES:
                 raise TaskError("edit_forbidden", "edit requires a card in Issues, Ready or Blocked", 3)
             number = _task_number(task)
             update: dict[str, Any] = {}
