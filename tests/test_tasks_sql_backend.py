@@ -841,6 +841,29 @@ class SqlTaskWriterTests(SqlBoardCase):
         self.assertNotIn("transaction is aborted", str(raised.exception))
         self.assertNothingSurvived("rq-sql")
 
+    def test_a_failed_move_statement_answers_with_its_own_cause(self) -> None:
+        self._place("ummanu-468", "in_progress")
+        original = psycopg.Cursor.execute
+
+        def failing(cursor, query, *args, **kwargs):
+            if str(query).startswith("UPDATE tasks SET state = "):
+                return original(cursor, "SELECT * FROM no_such_table")
+            return original(cursor, query, *args, **kwargs)
+
+        with mock.patch.object(psycopg.Cursor, "execute", failing), self.assertRaises(TaskError) as raised:
+            self.writer.move(
+                role="dispatcher",
+                actor="d",
+                reference="ummanu-468",
+                target="validate",
+                reason="submit",
+                request_id="rq-move-sql",
+            )
+        self.assertIn("no_such_table", str(raised.exception))
+        self.assertNotIn("transaction is aborted", str(raised.exception))
+        self.assertEqual(self.reader.show("ummanu-468")["state"], "in_progress")
+        self.assertNothingSurvived("rq-move-sql")
+
     def test_a_failed_mutation_leaves_neither_effect_nor_claim(self) -> None:
         from ummanu.tasks import TaskError
 
